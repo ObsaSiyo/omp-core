@@ -1,6 +1,5 @@
-#!/usr/bin/env bun
 /**
- * `bun setup` entrypoint. Installs the application's workspace and its pinned
+ * Implementation for `bun setup`. Installs the application's workspace and its pinned
  * `omp-api` dependency, then links the coding-agent and omp CLI. The Rust addon
  * is built and released separately by `omp-engine` and `omp-api`.
  *
@@ -73,25 +72,27 @@ const steps: Step[] = [
 	{ label: "link omp", cmd: ["sh", "src/features/setup/link-omp.sh"] },
 ];
 
-for (const step of steps) {
-	console.log(`\n▶ ${step.label}`);
-	if (step.label === "link omp" && process.platform === "win32") {
-		const exitCode = linkOmpWindows(repoRoot);
+export async function runSetup(): Promise<void> {
+	for (const step of steps) {
+		console.log(`\n▶ ${step.label}`);
+		if (step.label === "link omp" && process.platform === "win32") {
+			const exitCode = linkOmpWindows(repoRoot);
+			if (exitCode !== 0) {
+				console.error(`\nsetup step "${step.label}" failed (exit ${exitCode})`);
+				process.exit(exitCode);
+			}
+			continue;
+		}
+		const proc = Bun.spawn(step.cmd, {
+			cwd: step.cwd ?? repoRoot,
+			env: process.env,
+			stdout: "inherit",
+			stderr: "inherit",
+		});
+		const exitCode = await proc.exited;
 		if (exitCode !== 0) {
 			console.error(`\nsetup step "${step.label}" failed (exit ${exitCode})`);
-			process.exit(exitCode);
+			process.exit(exitCode || 1);
 		}
-		continue;
-	}
-	const proc = Bun.spawn(step.cmd, {
-		cwd: step.cwd ?? repoRoot,
-		env: process.env,
-		stdout: "inherit",
-		stderr: "inherit",
-	});
-	const exitCode = await proc.exited;
-	if (exitCode !== 0) {
-		console.error(`\nsetup step "${step.label}" failed (exit ${exitCode})`);
-		process.exit(exitCode || 1);
 	}
 }
