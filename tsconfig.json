@@ -44,9 +44,6 @@
 			"path": "./packages/mnemopi"
 		},
 		{
-			"path": "./packages/natives"
-		},
-		{
 			"path": "./packages/omptype"
 		},
 		{
