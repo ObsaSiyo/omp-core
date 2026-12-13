@@ -1,0 +1,18 @@
+# Context-aware omp execution
+
+**Status:** implemented. Evidence: omp-durable-agents commits be93435cde; cards in tasks/resource-context-awareness.md. No compaction, pruning, reset, provider switch or transcript disclosure is authorized by this spec. Target the installed runtime after resolving its source revision and supported model/provider contracts.
+
+## Boundary
+
+The active model's usable context window is separate from [token usage](resource-token-awareness.md), [cost accounting](resource-cost-awareness.md) and [budget admission](resource-budget-awareness.md). Installed omp already reports RPC `contextUsage`, implements threshold/mid-turn/idle maintenance, local reduction, notes-backed rollover, model-backed summaries and provider-native compaction. The gap is a session-bound projected-next-turn decision and truthful uncertainty/disclosure status, not a new compaction engine. A saved journal differs from provider-visible context; discarded or pruned history cannot be recovered by policy changes.
+
+- **X1. Effective window.** Extend existing `contextUsage` with a projected next-turn fit for the selected model/API, effective prompt and tools, output/reasoning headroom, modality/image limits and replay compatibility. Distinguish measured, estimated and unknown occupancy; text-only counts cannot establish an exact image or opaque-provider budget.
+- **X2. Safe action choice.** Reuse installed maintenance policy and method order. Prefer no maintenance when the request fits; when not, explain the least costly supported action and its loss/disclosure: local reduction, notes-backed rollover if enabled and tools are present, model-backed summary, compatible native compaction or an explicitly approved model change. Do not add a competing compactor or silent reset/destructive fallback.
+- **X3. Authorization and cost.** Identify which action sends transcript data to a model/provider, modifies journal/notes, or can drop detail. Reserve its prospective tokens/cost and require approval for its disclosure and history effects before running. If the required headroom cannot be established or a safe method is unavailable, stop the turn with recoverable prompt/context rather than improvising a fallback.
+- **X4. Continuity.** Across branch, resume, provider switch and subagent start, use the actual resulting context and model-specific replay compatibility. Do not pretend a compact summary restores original bytes, or that a provider-native opaque payload can be read by another provider. Keep immutable references to recoverable history where available and mark absent/pruned history unrecoverable.
+- **X5. API.** Extend session-bound RPC status beyond current `contextUsage` with projected fit, uncertainty, last maintenance method and loss/disclosure notes. An authorized action returns the observed journal/compaction result and new headroom, not merely an acknowledgement. Context-cap failure is not task completion and must not trigger unbounded loop retries.
+
+## Acceptance
+
+- **X6. Tests:** short context proceeds without compaction; image/opaque state reports uncertain occupancy; threshold and mid-turn paths honor selected policy; unsupported notes-backed tools cannot be chosen; a provider switch handles incompatible replay explicitly; a failed/no-progress compaction does not silently escalate to reset; a scheduled due turn checks its then-current context before admission; pruned history is never represented as recovered.
+- **X7. Integration:** preserve existing `compaction.*`, `snapcompact.*`, `branchSummary.*` and `contextPromotion.enabled` behavior unless a separately approved migration changes it. Host-bound budget and token/cost reports remain distinct from context fit.

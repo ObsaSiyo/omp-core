@@ -1,0 +1,5 @@
+{
+	"extends": ["../tsconfig.workspace.json", "./src/ssh/tsconfig.json"],
+	"include": ["src", "test", "scripts", "examples"],
+	"exclude": ["examples/extensions/with-deps"]
+}

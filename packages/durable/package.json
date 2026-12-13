@@ -1,0 +1,52 @@
+{
+  "name": "@oh-my-pi/pi-durable",
+  "version": "19.4.11",
+  "type": "module",
+  "description": "Durable bot runtime and feature contracts",
+  "license": "MIT",
+  "main": "./src/index.ts",
+  "files": ["src", "test", "docs", "prompts", "README.md"],
+  "exports": {
+    ".": "./src/index.ts",
+    "./contracts/*": "./src/contracts/*.ts",
+    "./utils/*": "./src/utils/*.ts",
+    "./features/*": "./src/features/*.ts",
+    "./features/approvals": "./src/features/approvals/index.ts",
+    "./features/artifacts": "./src/features/artifacts/index.ts",
+    "./features/budget-control": "./src/features/budget-control/index.ts",
+    "./features/collaboration": "./src/features/collaboration/index.ts",
+    "./features/continuation": "./src/features/continuation/index.ts",
+    "./features/inbox": "./src/features/inbox/index.ts",
+    "./features/memory": "./src/features/memory/index.ts",
+    "./features/notifications": "./src/features/notifications/index.ts",
+    "./features/objectives": "./src/features/objectives/index.ts",
+    "./features/observability": "./src/features/observability/index.ts",
+    "./features/runtime": "./src/features/runtime/index.ts",
+    "./features/scheduling": "./src/features/scheduling/index.ts",
+    "./features/steering": "./src/features/steering/index.ts",
+    "./features/target-verification": "./src/features/target-verification/index.ts",
+    "./features/transport": "./src/features/transport/index.ts",
+    "./features/todo-matrix": "./src/features/todo-matrix/index.ts",
+    "./features/ledger": "./src/features/ledger/index.ts",
+    "./features/spec": "./src/features/spec/index.ts",
+    "./features/wait": "./src/features/wait/index.ts",
+    "./features/workspace": "./src/features/workspace/index.ts",
+    "./lib/*": "./src/lib/*.ts",
+    "./src/*": "./src/*.ts",
+    "./prompts/*": "./prompts/*"
+  },
+  "scripts": {
+    "check:types": "bun check --no-script -p tsconfig.json",
+    "lint": "oxlint src test"
+  },
+  "devDependencies": {
+    "@types/bun": "catalog:"
+  },
+  "dependencies": {
+    "@oh-my-pi/pi-natives": "catalog:",
+    "@oh-my-pi/pi-utils": "catalog:"
+  },
+  "engines": {
+    "bun": ">=1.4.4"
+  }
+}

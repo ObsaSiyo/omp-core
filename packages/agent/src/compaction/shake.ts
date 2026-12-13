@@ -1,0 +1,1664 @@
+/**
+ * Context-reducing surgical compaction ("shake").
+ *
+ * `shake` reduces live context progressively in relevance order:
+ * 1. Dead-weight elision (useless tool results, superseded file reads).
+ * 2. Structural compaction (head/tail + structural anchors + recovery pointer)
+ *    on low-relevance tool results, oversized tool-call arguments, and blocks.
+ * 3. Full elision of low-relevance regions, followed (when `targetTokens` is
+ *    set and still over budget) by paired `(toolCall, toolResult)` exchange
+ *    collapse so skeleton framing from irrelevant turns never starves
+ *    high-relevance turns of budget.
+ * 4. High-relevance compaction/elision and (as a last resort under tight
+ *    budgets) long non-tail prose and soft protect-tail trimming, always keeping
+ *    the newest user message and latest assistant reply intact.
+ *
+ * Assistant thinking is a candidate whenever the caller measures what dropping
+ * it saves on the wire (`ShakeConfig.thinkingSavings`); it is only ever elided
+ * whole, never compacted, since signed reasoning cannot be rewritten in place.
+ *
+ * Relevance scores may come from an external contextual ranker (such as
+ * Spotlight given a followup query) or fall back to deterministic algorithmic
+ * ranking (recency + region kind + dead-weight signals). This module is the
+ * pure layer — region detection, progressive planning, and in-place mutation
+ * only. Artifact offload, persistence, Spotlight RPC, and provider-session
+ * teardown are orchestrated by the caller (`SessionMaintenance`).
+ *
+ * Layering mirrors `pruning.ts`: no I/O here.
+ */
+
+import type { AssistantMessage, TextContent, ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import {
+	compactShakeText,
+	shakeBlockRanges,
+	shakeCompactFooter,
+	shakePlaceholder,
+} from "@oh-my-pi/pi-utils/shake-text";
+import type { Tokenizer } from "../tokenizer";
+import type { AgentMessage } from "../types";
+import type { CustomMessageEntry, SessionEntry, SessionMessageEntry } from "./entries";
+import { invalidateMessageCache } from "./message-cache";
+import {
+	collectToolCallsById,
+	getToolResultMessage,
+	isArtifactRecoveryToolResult,
+	isProtectedToolResult,
+	isSkillReadToolResult,
+	type ProtectedToolMatcher,
+} from "./tool-protection";
+
+export interface ShakeConfig {
+	/** Keep the most recent context tokens (across all entries) intact during Stages 1–3. */
+	protectTokens: number;
+	/** Only shake when total estimated savings meets this threshold. */
+	minSavings: number;
+	/** Tool-result protection matchers. String entries protect every result from that tool; predicates may inspect the paired tool call. */
+	protectedTools: ProtectedToolMatcher[];
+	/** Minimum token size for a fenced/XML block to be eligible. */
+	fenceMinTokens: number;
+	/**
+	 * Compaction boundary (`firstKeptEntryId` of the latest compaction). Entries
+	 * before it are summarized away and never sent, so they are skipped — shaking
+	 * them only churns persisted history. Undefined = no compaction (whole branch
+	 * is sent). Note: shake still elides the warm cached prefix at/after the
+	 * boundary — that is its job as a compaction-class reducer.
+	 */
+	keepBoundaryId?: string;
+	/**
+	 * Target post-shake token budget across entries from `keepBoundaryId` onward.
+	 * When set, progressive trimming escalates in ascending relevance order and
+	 * stops as soon as estimated context `<= targetTokens`.
+	 */
+	targetTokens?: number;
+	/** Minimum token size for an oversized string argument inside a `toolCall` (e.g. `write.content`, `edit.input`, `bash.command`). */
+	toolCallArgMinTokens?: number;
+	/** Minimum token size for non-tail prose text blocks eligible in Stage 4 deep trim. */
+	proseMinTokens?: number;
+	/**
+	 * Whether Stage 2 structural compaction runs before full elision.
+	 * Enabled by default; disabled for overflow rescue where maximum immediate
+	 * token reduction is required.
+	 */
+	compactStage?: boolean;
+	/**
+	 * Context tokens the next request stops sending when an assistant turn drops
+	 * its thinking blocks; 0 when the provider replays them regardless. Thinking
+	 * is a shake candidate only when set: this layer cannot see the wire.
+	 */
+	thinkingSavings?: (message: AssistantMessage) => number;
+}
+
+/** Auto-shake config: protects the live tail, conservative thresholds. */
+export const DEFAULT_SHAKE_CONFIG: ShakeConfig = {
+	protectTokens: 16_000,
+	minSavings: 4_000,
+	protectedTools: ["skill", isSkillReadToolResult, isArtifactRecoveryToolResult],
+	fenceMinTokens: 400,
+};
+
+/**
+ * Manual `/shake`: aggressive — no savings threshold and trims eligible
+ * regions across history, artifact recovery reads included (the user's full
+ * escape hatch). Still keeps a small recent tail so it cannot strip the tool
+ * results the agent is currently working from (#7776).
+ */
+export const AGGRESSIVE_SHAKE_CONFIG: ShakeConfig = {
+	protectTokens: 4_000,
+	minSavings: 0,
+	protectedTools: ["skill", isSkillReadToolResult],
+	fenceMinTokens: 400,
+};
+
+/** Compaction dead-end rescue: aggressive reach, full elision, artifact recovery reads stay protected. */
+export const RESCUE_SHAKE_CONFIG: ShakeConfig = {
+	...AGGRESSIVE_SHAKE_CONFIG,
+	// Rescue must be able to elide the newest oversized result even inside the
+	// manual preset's recent-tail window (#7776) — a dead-end recovery that
+	// cannot drop its blocker is not a recovery.
+	protectTokens: 0,
+	compactStage: false,
+	protectedTools: [...AGGRESSIVE_SHAKE_CONFIG.protectedTools, isArtifactRecoveryToolResult],
+};
+
+/** Rough token cost of a placeholder line; floors tool-result regions and feeds the savings gate. */
+const PLACEHOLDER_TOKEN_ESTIMATE = 16;
+/** Estimated token cost of a single collapsed-call summary entry inside an assistant turn. */
+const COLLAPSED_EXCHANGE_OVERHEAD_TOKENS = 10;
+/** Default minimum tokens for an oversized string argument on a `toolCall` block. */
+const DEFAULT_TOOL_CALL_ARG_MIN_TOKENS = 200;
+/** Default minimum tokens for a prose block to be considered during Stage 4 deep trim. */
+const DEFAULT_PROSE_MIN_TOKENS = 600;
+/** Fraction of non-dead-weight eligible regions kept structurally compacted in unbudgeted progressive `/shake`. */
+const UNBUDGETED_COMPACT_TOP_FRACTION = 0.3;
+/** Minimum relative token reduction required for Stage 2 structural compaction to beat keeping/eliding. */
+const MIN_COMPACT_SAVINGS_RATIO = 0.35;
+/** Minimum absolute tokens saved for Stage 2 structural compaction to be worthwhile. */
+const MIN_COMPACT_SAVINGS_TOKENS = 48;
+/** Score boundary separating low-relevance regions (shed aggressively first) from high-relevance regions. */
+const HIGH_RELEVANCE_THRESHOLD = 0.55;
+
+interface ShakeRegionBase {
+	/** Entry index on the branch. */
+	entryIndex: number;
+	/** 1-based user turn number (0 for entries before the first user message). */
+	turnIndex: number;
+	/** Whether this region sits inside the configured `protectTokens` tail. */
+	inProtectTail: boolean;
+	/** Estimated tokens in the removable/compactable content only; retained images are excluded. */
+	tokens: number;
+	originalText: string;
+	/** Human label for the offload doc (tool name, role, or customType). */
+	label: string;
+}
+
+/** A located eligible tool-result region. */
+export interface ToolResultShakeRegion extends ShakeRegionBase {
+	kind: "toolResult";
+	entry: SessionMessageEntry;
+	toolCallId: string;
+	toolName: string;
+	/** Compact summary of paired tool-call arguments (path, command, query, etc.). */
+	toolArgsSummary: string;
+	isError: boolean;
+	useless: boolean;
+	/** True when a later read of the same target or a later edit/write to the same file supersedes this result. */
+	superseded: boolean;
+}
+
+/** An oversized string value inside a `toolCall.arguments` object (e.g. `write.content`, `edit.input`, `bash.command`). */
+export interface ToolCallArgShakeRegion extends ShakeRegionBase {
+	kind: "toolCallArg";
+	entry: SessionMessageEntry;
+	toolCallId: string;
+	toolName: string;
+	toolArgsSummary: string;
+	/** Index of the `toolCall` block in `assistant.content`. */
+	blockIndex: number;
+	/** Key inside `toolCall.arguments` whose string value is compacted/elided. */
+	argKey: string;
+}
+
+/**
+ * A paired `(toolCall, toolResult)` exchange that can be collapsed atomically
+ * out of LLM context under tight budgets (removing the `toolCall` from
+ * `assistantEntry` with a compact note and stamping `collapsedAt` on `entry`).
+ */
+export interface ToolExchangeCollapseRegion extends ShakeRegionBase {
+	kind: "toolExchange";
+	/** The `toolResult` entry being collapsed out of LLM context. */
+	entry: SessionMessageEntry;
+	/** The `assistant` entry owning the paired `toolCall` block. */
+	assistantEntry: SessionMessageEntry;
+	assistantEntryIndex: number;
+	toolCallId: string;
+	toolName: string;
+	toolArgsSummary: string;
+	/** Total estimated tokens of the paired toolCall block + toolResult message. */
+	callTokens: number;
+	resultTokens: number;
+	isError: boolean;
+	useless: boolean;
+	superseded: boolean;
+}
+
+/** A located eligible fenced/XML block inside a message or custom message. */
+export interface BlockShakeRegion extends ShakeRegionBase {
+	kind: "block";
+	entry: SessionMessageEntry | CustomMessageEntry;
+	/** Index into the content array, or -1 for string-form content. */
+	blockIndex: number;
+	/** Character offsets into the target text (start inclusive, end exclusive). */
+	start: number;
+	end: number;
+}
+
+/** A long prose text block eligible only during Stage 4 deep trim when a strict token budget is set. */
+export interface ProseShakeRegion extends ShakeRegionBase {
+	kind: "prose";
+	entry: SessionMessageEntry | CustomMessageEntry;
+	/** Index into the content array, or -1 for string-form content. */
+	blockIndex: number;
+	start: number;
+	end: number;
+}
+
+/**
+ * Every thinking and redacted-thinking block of one assistant turn. Elision
+ * drops them without a placeholder: signed reasoning cannot be rewritten in
+ * place, and the turn's visible reply and tool calls carry its outcome.
+ */
+export interface ThinkingShakeRegion extends ShakeRegionBase {
+	kind: "thinking";
+	entry: SessionMessageEntry;
+	/** Thinking blocks removed with the region. */
+	blocks: number;
+}
+
+export type ShakeRegion =
+	| ToolResultShakeRegion
+	| ToolCallArgShakeRegion
+	| ToolExchangeCollapseRegion
+	| BlockShakeRegion
+	| ProseShakeRegion
+	| ThinkingShakeRegion;
+
+/** Stable structural key for a {@link ShakeRegion}, independent of object identity across scans. */
+export function shakeRegionKey(region: ShakeRegion): string {
+	switch (region.kind) {
+		case "toolResult":
+			return `${region.entryIndex}:toolResult`;
+		case "toolCallArg":
+			return `${region.entryIndex}:toolCallArg:${region.blockIndex}:${region.argKey}`;
+		case "toolExchange":
+			return `${region.entryIndex}:toolExchange:${region.toolCallId}`;
+		case "block":
+		case "prose":
+			return `${region.entryIndex}:${region.kind}:${region.blockIndex}:${region.start}:${region.end}`;
+		case "thinking":
+			return `${region.entryIndex}:thinking`;
+	}
+}
+
+/** `content` without thinking or redacted-thinking blocks: what an assistant turn keeps once its reasoning is shaken. */
+export function stripThinking(content: AssistantMessage["content"]): AssistantMessage["content"] {
+	return content.filter(block => block.type !== "thinking" && block.type !== "redactedThinking");
+}
+
+/** Session entries mutated when `region` is applied (used for atomic rollback snapshots). */
+export function shakeRegionTouchedEntries(region: ShakeRegion): SessionEntry[] {
+	return region.kind === "toolExchange" ? [region.entry, region.assistantEntry] : [region.entry];
+}
+
+/** Trim decision applied to one region. */
+export type ShakeActionLevel = "compact" | "elide" | "collapse";
+
+/** One planned replacement produced by {@link planProgressiveShake}. */
+export interface ProgressiveShakeItem {
+	region: ShakeRegion;
+	level: ShakeActionLevel;
+	/** 1-based region number inside the recovery artifact. */
+	regionNumber: number;
+	/** Relevance score in [0, 1] used to order shedding. */
+	score: number;
+	replacement: string;
+	replacementTokens: number;
+}
+
+/** Full output of {@link planProgressiveShake}. */
+export interface ProgressiveShakePlan {
+	/** Ordered planned mutations (document order; safe to pass straight to `applyShakeRegions`). */
+	items: ProgressiveShakeItem[];
+	/** Regions whose originals must be persisted to the recovery artifact (in `regionNumber` order). */
+	artifactRegions: ShakeRegion[];
+	/** Estimated branch tokens (from `keepBoundaryId` onward) before shaking. */
+	tokensBefore: number;
+	/** Estimated branch tokens (from `keepBoundaryId` onward) after shaking. */
+	tokensAfter: number;
+	/** Estimated tokens reclaimed (`tokensBefore - tokensAfter`). */
+	tokensFreed: number;
+	toolResultsCompacted: number;
+	toolResultsDropped: number;
+	blocksCompacted: number;
+	blocksDropped: number;
+	proseCompacted: number;
+	proseDropped: number;
+	thinkingBlocksDropped: number;
+	/** Highest aggression stage activated (0 = no-op, 1 = dead-weight, 2 = compact, 3 = elide/collapse, 4 = deep trim). */
+	stageReached: 0 | 1 | 2 | 3 | 4;
+}
+
+function toolResultText(
+	message: ToolResultMessage,
+	tokenizer: Tokenizer,
+): { originalText: string; tokens: number } | undefined {
+	const fragments: string[] = [];
+	for (const block of message.content) {
+		if (block.type === "text" && block.text.length > 0) fragments.push(block.text);
+	}
+	if (fragments.length === 0) return undefined;
+	return {
+		originalText: fragments.join("\n"),
+		tokens: tokenizer.countTokens(fragments),
+	};
+}
+
+/** Estimate the token contribution of an entry for branch totals and the protect-recent window. */
+export function estimateShakeEntryTokens(entry: SessionEntry, tokenizer: Tokenizer): number {
+	if (entry.type === "message") {
+		return tokenizer.countMessage(entry.message);
+	}
+	if (entry.type === "custom_message") {
+		const content = entry.content;
+		if (typeof content === "string") return content.length === 0 ? 0 : tokenizer.countTokens(content);
+		const fragments = content.filter((block): block is TextContent => block.type === "text").map(block => block.text);
+		return fragments.length === 0 ? 0 : tokenizer.countTokens(fragments);
+	}
+	return 0;
+}
+
+function summarizeToolArgs(call: ToolCall | undefined): string {
+	if (!call?.arguments || typeof call.arguments !== "object") return "";
+	const args = call.arguments as Record<string, unknown>;
+	const primary = args.path ?? args.command ?? args.pattern ?? args.query ?? args.url ?? args.file;
+	if (typeof primary === "string" && primary.trim().length > 0) {
+		const clean = primary.replace(/\s+/g, " ").trim();
+		return clean.length > 120 ? `${clean.slice(0, 119)}…` : clean;
+	}
+	return "";
+}
+
+/** Strip trailing `:line-range` / `:raw` read selectors to obtain the base file path for supersession checks. */
+function baseReadPath(rawPath: string): string {
+	const trimmed = rawPath.trim();
+	const colon = trimmed.indexOf(":");
+	if (colon <= 0) return trimmed;
+	// Preserve URL schemes like `local://` or `help://` and Windows drive prefixes like `C:\`.
+	if (trimmed.slice(colon, colon + 3) === "://" || (colon === 1 && /^[a-zA-Z]$/.test(trimmed[0]))) {
+		const second = trimmed.indexOf(":", colon + 3);
+		return second > 0 ? trimmed.slice(0, second) : trimmed;
+	}
+	return trimmed.slice(0, colon);
+}
+
+/** Extract path arguments modified by an `edit` or `write` tool call. */
+function extractModifiedPaths(call: ToolCall | undefined): string[] {
+	if (!call?.arguments || typeof call.arguments !== "object") return [];
+	const args = call.arguments as Record<string, unknown>;
+	if (call.name === "write" && typeof args.path === "string" && args.path.trim()) {
+		return [args.path.trim()];
+	}
+	if (call.name === "edit") {
+		if (typeof args.path === "string" && args.path.trim()) return [args.path.trim()];
+		if (typeof args.input === "string") {
+			const paths: string[] = [];
+			for (const match of args.input.matchAll(/^\*\*\* (?:Edit|Add|Delete|Update) File:\s*(.+)$/gm)) {
+				const p = match[1]?.trim();
+				if (p) paths.push(p);
+			}
+			return paths;
+		}
+	}
+	return [];
+}
+
+/** Detect earlier successful `read` results superseded by a later identical read or later edit/write to the same file. */
+function computeSupersededReadEntryIndexes(
+	entries: readonly SessionEntry[],
+	boundaryIndex: number,
+	toolCallsById: ReadonlyMap<string, ToolCall>,
+): Set<number> {
+	const superseded = new Set<number>();
+	const seenExactReads = new Set<string>();
+	const seenModifiedBasePaths = new Set<string>();
+
+	for (let i = entries.length - 1; i >= boundaryIndex; i--) {
+		const toolResult = getToolResultMessage(entries[i]);
+		if (!toolResult || toolResult.isError === true || toolResult.collapsedAt !== undefined) continue;
+		const call = toolCallsById.get(toolResult.toolCallId);
+		if (!call) continue;
+
+		if (call.name === "edit" || call.name === "write") {
+			for (const p of extractModifiedPaths(call)) seenModifiedBasePaths.add(baseReadPath(p));
+			continue;
+		}
+		if (call.name === "read" && call.arguments && typeof call.arguments === "object") {
+			const rawPath = (call.arguments as Record<string, unknown>).path;
+			if (typeof rawPath !== "string" || !rawPath.trim()) continue;
+			const exact = rawPath.trim();
+			const base = baseReadPath(exact);
+			if (seenExactReads.has(exact) || seenModifiedBasePaths.has(base)) {
+				superseded.add(i);
+			} else {
+				seenExactReads.add(exact);
+			}
+		}
+	}
+	return superseded;
+}
+
+function pushBlockAndProseRegions(
+	entry: SessionMessageEntry | CustomMessageEntry,
+	entryIndex: number,
+	turnIndex: number,
+	inProtectTail: boolean,
+	blockIndex: number,
+	text: string,
+	tokenizer: Tokenizer,
+	config: ShakeConfig,
+	label: string,
+	includeProse: boolean,
+	out: ShakeRegion[],
+): void {
+	for (const range of shakeBlockRanges(text)) {
+		const slice = text.slice(range.start, range.end);
+		if (slice.length === 0) continue;
+		const tokens = tokenizer.countTokens(slice);
+		if (tokens < config.fenceMinTokens) continue;
+		out.push({
+			kind: "block",
+			entry,
+			entryIndex,
+			turnIndex,
+			inProtectTail,
+			blockIndex,
+			start: range.start,
+			end: range.end,
+			tokens,
+			originalText: slice,
+			label,
+		});
+	}
+	if (includeProse && text.length > 0) {
+		const proseMin = config.proseMinTokens ?? DEFAULT_PROSE_MIN_TOKENS;
+		const tokens = tokenizer.countTokens(text);
+		if (tokens >= proseMin) {
+			out.push({
+				kind: "prose",
+				entry,
+				entryIndex,
+				turnIndex,
+				inProtectTail,
+				blockIndex,
+				start: 0,
+				end: text.length,
+				tokens,
+				originalText: text,
+				label,
+			});
+		}
+	}
+}
+
+function pushThinkingRegion(
+	entry: SessionMessageEntry,
+	message: AssistantMessage,
+	entryIndex: number,
+	turnIndex: number,
+	inProtectTail: boolean,
+	thinkingSavings: (message: AssistantMessage) => number,
+	out: ShakeRegion[],
+): void {
+	const texts: string[] = [];
+	let blocks = 0;
+	for (const block of message.content) {
+		if (block.type === "thinking") {
+			blocks++;
+			if (block.thinking.length > 0) texts.push(block.thinking);
+		} else if (block.type === "redactedThinking") {
+			blocks++;
+			texts.push("[redacted thinking]");
+		}
+	}
+	if (blocks === 0) return;
+	const tokens = thinkingSavings(message);
+	if (tokens <= 0) return;
+	out.push({
+		kind: "thinking",
+		entry,
+		entryIndex,
+		turnIndex,
+		inProtectTail,
+		tokens,
+		originalText: texts.join("\n\n"),
+		label: "thinking",
+		blocks,
+	});
+}
+
+function collectToolCallArgRegions(
+	entry: SessionMessageEntry,
+	entryIndex: number,
+	turnIndex: number,
+	inProtectTail: boolean,
+	tokenizer: Tokenizer,
+	config: ShakeConfig,
+	out: ShakeRegion[],
+): void {
+	const message = entry.message;
+	if (message.role !== "assistant") return;
+	const minTokens = config.toolCallArgMinTokens ?? DEFAULT_TOOL_CALL_ARG_MIN_TOKENS;
+	for (let bi = 0; bi < message.content.length; bi++) {
+		const block = message.content[bi];
+		if (block.type !== "toolCall" || !block.arguments || typeof block.arguments !== "object") continue;
+		const args = block.arguments as Record<string, unknown>;
+		const summary = summarizeToolArgs(block);
+		for (const argKey in args) {
+			const rawValue = args[argKey];
+			// Keep small identifier/path fields intact so the model always knows which file/target was touched.
+			if (argKey === "path" || argKey === "file" || typeof rawValue !== "string") continue;
+			if (rawValue.startsWith("[shaken ~") || rawValue.includes("compacted (~")) continue;
+			if (rawValue.length < minTokens * 2) continue;
+			const tokens = tokenizer.countTokens(rawValue);
+			if (tokens < minTokens) continue;
+			out.push({
+				kind: "toolCallArg",
+				entry,
+				entryIndex,
+				turnIndex,
+				inProtectTail,
+				toolCallId: block.id,
+				toolName: block.name,
+				toolArgsSummary: summary,
+				blockIndex: bi,
+				argKey,
+				tokens,
+				originalText: rawValue,
+				label: `${block.name}.${argKey}`,
+			});
+		}
+	}
+}
+
+function collectMessageTextRegions(
+	entry: SessionMessageEntry | CustomMessageEntry,
+	entryIndex: number,
+	turnIndex: number,
+	inProtectTail: boolean,
+	tokenizer: Tokenizer,
+	config: ShakeConfig,
+	includeProse: boolean,
+	includeToolCallArgs: boolean,
+	out: ShakeRegion[],
+): void {
+	if (entry.type === "message") {
+		const message = entry.message;
+		if (message.role === "assistant") {
+			for (let bi = 0; bi < message.content.length; bi++) {
+				const block = message.content[bi];
+				if (block.type === "text") {
+					pushBlockAndProseRegions(
+						entry,
+						entryIndex,
+						turnIndex,
+						inProtectTail,
+						bi,
+						block.text,
+						tokenizer,
+						config,
+						"assistant",
+						includeProse,
+						out,
+					);
+				}
+			}
+			if (includeToolCallArgs) {
+				collectToolCallArgRegions(entry, entryIndex, turnIndex, inProtectTail, tokenizer, config, out);
+			}
+			return;
+		}
+		if (message.role === "user" || message.role === "developer") {
+			scanContentBlocks(
+				entry,
+				entryIndex,
+				turnIndex,
+				inProtectTail,
+				message.content,
+				tokenizer,
+				config,
+				message.role,
+				includeProse && message.role === "user",
+				out,
+			);
+		}
+		return;
+	}
+	scanContentBlocks(
+		entry,
+		entryIndex,
+		turnIndex,
+		inProtectTail,
+		entry.content,
+		tokenizer,
+		config,
+		entry.customType,
+		false,
+		out,
+	);
+}
+
+function scanContentBlocks(
+	entry: SessionMessageEntry | CustomMessageEntry,
+	entryIndex: number,
+	turnIndex: number,
+	inProtectTail: boolean,
+	content: string | Array<{ type: string; text?: string }>,
+	tokenizer: Tokenizer,
+	config: ShakeConfig,
+	label: string,
+	includeProse: boolean,
+	out: ShakeRegion[],
+): void {
+	if (typeof content === "string") {
+		pushBlockAndProseRegions(
+			entry,
+			entryIndex,
+			turnIndex,
+			inProtectTail,
+			-1,
+			content,
+			tokenizer,
+			config,
+			label,
+			includeProse,
+			out,
+		);
+		return;
+	}
+	for (let bi = 0; bi < content.length; bi++) {
+		const block = content[bi];
+		if (block.type === "text" && typeof block.text === "string") {
+			pushBlockAndProseRegions(
+				entry,
+				entryIndex,
+				turnIndex,
+				inProtectTail,
+				bi,
+				block.text,
+				tokenizer,
+				config,
+				label,
+				includeProse,
+				out,
+			);
+		}
+	}
+}
+
+interface BranchScan {
+	boundaryIndex: number;
+	totalTokens: number;
+	regions: ShakeRegion[];
+	lastTurnIndex: number;
+	lastAssistantEntryIndex: number;
+	lastUserEntryIndex: number;
+}
+
+function scanBranchRegions(
+	entries: SessionEntry[],
+	tokenizer: Tokenizer,
+	config: ShakeConfig,
+	options: {
+		includeProtectedTail: boolean;
+		includeProse: boolean;
+		includeToolCallArgs: boolean;
+		includeToolExchanges: boolean;
+		includeThinking: boolean;
+	},
+): BranchScan {
+	const n = entries.length;
+	const boundaryIndex =
+		config.keepBoundaryId === undefined
+			? 0
+			: Math.max(
+					0,
+					entries.findIndex(entry => entry.id === config.keepBoundaryId),
+				);
+	if (n === 0) {
+		return {
+			boundaryIndex: 0,
+			totalTokens: 0,
+			regions: [],
+			lastTurnIndex: 0,
+			lastAssistantEntryIndex: -1,
+			lastUserEntryIndex: -1,
+		};
+	}
+
+	// Tokens of all entries strictly more recent than index i.
+	// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
+	const accumulatedAfter = new Array<number>(n);
+	let acc = 0;
+	let totalTokens = 0;
+	for (let i = n - 1; i >= 0; i--) {
+		accumulatedAfter[i] = acc;
+		const tokens = estimateShakeEntryTokens(entries[i], tokenizer);
+		acc += tokens;
+		if (i >= boundaryIndex) totalTokens += tokens;
+	}
+
+	// Precompute 1-based user turn index, tail anchors, and assistant call owners.
+	// oxlint-disable-next-line unicorn/no-new-array -- length preallocation
+	const turnByEntry = new Array<number>(n);
+	let currentTurn = 0;
+	let lastAssistantEntryIndex = -1;
+	let lastUserEntryIndex = -1;
+	const callOwnerById = new Map<string, { entry: SessionMessageEntry; entryIndex: number; call: ToolCall }>();
+	for (let i = 0; i < n; i++) {
+		const entry = entries[i];
+		if (entry.type === "message") {
+			if (entry.message.role === "user") {
+				currentTurn++;
+				lastUserEntryIndex = i;
+			} else if (entry.message.role === "assistant") {
+				lastAssistantEntryIndex = i;
+				if (i >= boundaryIndex) {
+					for (const block of entry.message.content) {
+						if (block.type === "toolCall") {
+							callOwnerById.set(block.id, { entry, entryIndex: i, call: block });
+						}
+					}
+				}
+			}
+		}
+		turnByEntry[i] = currentTurn;
+	}
+
+	const toolCallsById = collectToolCallsById(entries);
+	const supersededReads = computeSupersededReadEntryIndexes(entries, boundaryIndex, toolCallsById);
+	const thinkingSavings = options.includeThinking ? config.thinkingSavings : undefined;
+	const regions: ShakeRegion[] = [];
+
+	for (let i = boundaryIndex; i < n; i++) {
+		const entry = entries[i];
+		const turnIndex = turnByEntry[i];
+		const inProtectTail = accumulatedAfter[i] < config.protectTokens;
+		const toolResult = getToolResultMessage(entry);
+		const uselessResult = toolResult !== undefined && toolResult.useless === true && toolResult.isError !== true;
+
+		if (!options.includeProtectedTail && !uselessResult && inProtectTail) continue;
+
+		if (toolResult) {
+			if (toolResult.collapsedAt !== undefined) continue;
+			const call = toolCallsById.get(toolResult.toolCallId);
+			const isProtected = isProtectedToolResult(toolResult, call, config.protectedTools);
+			if (isProtected) continue;
+			const argsSummary = summarizeToolArgs(call);
+			const text = toolResultText(toolResult, tokenizer);
+			const hasNonTextContent = toolResult.content.some(block => block.type !== "text");
+
+			if (toolResult.prunedAt === undefined && text && text.tokens > PLACEHOLDER_TOKEN_ESTIMATE) {
+				regions.push({
+					kind: "toolResult",
+					entry: entry as SessionMessageEntry,
+					entryIndex: i,
+					turnIndex,
+					inProtectTail,
+					tokens: text.tokens,
+					originalText: text.originalText,
+					label: toolResult.toolName,
+					toolCallId: toolResult.toolCallId,
+					toolName: toolResult.toolName,
+					toolArgsSummary: argsSummary,
+					isError: toolResult.isError === true,
+					useless: uselessResult,
+					superseded: supersededReads.has(i),
+				});
+			}
+
+			// Paired exchange collapse candidate (budgeted deep reduction only).
+			// Skip results with non-text content (images) or assistant turns bound to a native providerPayload.
+			if (options.includeToolExchanges && !hasNonTextContent) {
+				const owner = callOwnerById.get(toolResult.toolCallId);
+				if (
+					owner &&
+					owner.entry.message.role === "assistant" &&
+					owner.entry.message.providerPayload === undefined
+				) {
+					const callJson = JSON.stringify(owner.call.arguments ?? {});
+					const callTokens = tokenizer.countTokens(`${owner.call.name}(${callJson})`) + 14;
+					const resultTokens = estimateShakeEntryTokens(entry, tokenizer);
+					const combinedTokens = callTokens + resultTokens;
+					if (combinedTokens > COLLAPSED_EXCHANGE_OVERHEAD_TOKENS + 8) {
+						regions.push({
+							kind: "toolExchange",
+							entry: entry as SessionMessageEntry,
+							assistantEntry: owner.entry,
+							assistantEntryIndex: owner.entryIndex,
+							entryIndex: i,
+							turnIndex,
+							inProtectTail,
+							tokens: combinedTokens,
+							callTokens,
+							resultTokens,
+							originalText: `${owner.call.name}(${callJson})\n---\n${text?.originalText ?? ""}`,
+							label: `${toolResult.toolName} exchange`,
+							toolCallId: toolResult.toolCallId,
+							toolName: toolResult.toolName,
+							toolArgsSummary: argsSummary,
+							isError: toolResult.isError === true,
+							useless: uselessResult,
+							superseded: supersededReads.has(i),
+						});
+					}
+				}
+			}
+			continue;
+		}
+
+		if (entry.type === "message" || entry.type === "custom_message") {
+			// Reasoning leads its turn, so its region precedes the turn's text regions in document order.
+			if (thinkingSavings && entry.type === "message" && entry.message.role === "assistant") {
+				pushThinkingRegion(entry, entry.message, i, turnIndex, inProtectTail, thinkingSavings, regions);
+			}
+			collectMessageTextRegions(
+				entry as SessionMessageEntry | CustomMessageEntry,
+				i,
+				turnIndex,
+				inProtectTail,
+				tokenizer,
+				config,
+				options.includeProse,
+				options.includeToolCallArgs,
+				regions,
+			);
+		}
+	}
+
+	return {
+		boundaryIndex,
+		totalTokens,
+		regions,
+		lastTurnIndex: currentTurn,
+		lastAssistantEntryIndex,
+		lastUserEntryIndex,
+	};
+}
+
+/**
+ * Pure detection: locate every eligible tool-result and block shake region on a branch.
+ *
+ * Walks outside the protect-recent window (most recent `protectTokens` of
+ * context is kept intact), collects the text from eligible tool-result messages
+ * (honoring `protectedTools` and skipping already-pruned/collapsed results) and
+ * large fenced/XML blocks inside user/developer/assistant/custom messages.
+ * Contextually useless tool results bypass the protect window. Returns regions
+ * in document order. When combined estimated savings is below `minSavings`,
+ * returns `[]`.
+ */
+export function collectShakeRegions(entries: SessionEntry[], tokenizer: Tokenizer, config: ShakeConfig): ShakeRegion[] {
+	const { regions } = scanBranchRegions(entries, tokenizer, config, {
+		includeProtectedTail: false,
+		includeProse: false,
+		includeToolCallArgs: false,
+		includeToolExchanges: false,
+		includeThinking: false,
+	});
+	let savings = 0;
+	for (const region of regions) savings += Math.max(0, region.tokens - PLACEHOLDER_TOKEN_ESTIMATE);
+	if (savings < config.minSavings) return [];
+	return regions;
+}
+
+/**
+ * Collect every rankable candidate region after `keepBoundaryId`, including
+ * oversized `toolCall` arguments, assistant thinking (when the config measures
+ * it), Stage 4 prose candidates, budgeted paired `toolExchange` candidates, and
+ * regions inside `protectTokens` (flagged with
+ * `inProtectTail: true`). Used by external contextual rankers (Spotlight) and
+ * budget-targeted progressive trimming.
+ */
+export function collectAllShakeRegions(
+	entries: SessionEntry[],
+	tokenizer: Tokenizer,
+	config: ShakeConfig,
+): ShakeRegion[] {
+	const budgeted = typeof config.targetTokens === "number" && Number.isFinite(config.targetTokens);
+	return scanBranchRegions(entries, tokenizer, config, {
+		includeProtectedTail: true,
+		includeProse: budgeted,
+		includeToolCallArgs: true,
+		includeToolExchanges: budgeted,
+		includeThinking: true,
+	}).regions;
+}
+
+/**
+ * Deterministic relevance score in `[0, 1]` for score-free progressive trimming.
+ *
+ * Higher scores are preserved longer; lower scores are compacted, elided, or
+ * collapsed first. Dead weight (`useless` non-error results and superseded file
+ * reads) always sinks to the bottom; errors, edits, user blocks, and recent
+ * turns rise.
+ */
+export function scoreShakeRegionsAlgorithmically(
+	regions: readonly ShakeRegion[],
+	totalEntries: number,
+): Map<string, number> {
+	const scores = new Map<string, number>();
+	const denom = Math.max(1, totalEntries - 1);
+	for (const region of regions) {
+		const key = shakeRegionKey(region);
+		if (region.kind === "toolResult" || region.kind === "toolExchange") {
+			if (region.useless && !region.isError) {
+				scores.set(key, 0);
+				continue;
+			}
+			if (region.superseded) {
+				scores.set(key, 0.05);
+				continue;
+			}
+		}
+		const recency = Math.min(1, Math.max(0, region.entryIndex / denom));
+		let kindBonus = 0;
+		if (region.kind === "toolResult" || region.kind === "toolExchange") {
+			if (region.isError) kindBonus = 0.25;
+			else if (region.toolName === "edit" || region.toolName === "write") kindBonus = 0.15;
+		} else if (region.kind === "toolCallArg") {
+			kindBonus = region.toolName === "edit" || region.toolName === "write" ? 0.1 : 0.02;
+		} else if (region.kind === "block") {
+			kindBonus = region.label === "user" ? 0.14 : 0.06;
+		} else if (region.kind === "prose") {
+			kindBonus = region.label === "user" ? 0.18 : 0.12;
+		}
+		// Thinking earns no bonus: the turn's visible reply and tool calls already carry its outcome.
+		const score = Math.min(1, Math.max(0.06, 0.1 + 0.65 * recency + kindBonus));
+		scores.set(key, score);
+	}
+	return scores;
+}
+
+/** Options for {@link planProgressiveShake}. */
+export interface PlanProgressiveShakeOptions {
+	/** External relevance scores in `[0, 1]` keyed by {@link shakeRegionKey} (e.g. from Spotlight). Missing entries fall back to algorithmic scores. */
+	scores?: ReadonlyMap<string, number>;
+	/** Recovery artifact ID to embed in placeholders and compaction footers. */
+	artifactId?: string;
+	/** Restrict shedding to tool-result regions only (e.g. body-read timeout recovery). */
+	toolResultsOnly?: boolean;
+}
+
+function isDeadWeight(region: ShakeRegion): boolean {
+	return (
+		(region.kind === "toolResult" || region.kind === "toolExchange") &&
+		((region.useless && !region.isError) || region.superseded)
+	);
+}
+
+/** In-context replacement for an elided region; thinking leaves none behind. */
+function elisionText(region: ShakeRegion, regionNumber: number, artifactId: string | undefined): string {
+	return region.kind === "thinking" ? "" : shakePlaceholder(region.tokens, regionNumber, artifactId);
+}
+
+function slotKey(entryIndex: number, blockIndex: number): string {
+	return `${entryIndex}:${blockIndex}`;
+}
+
+/**
+ * Plan a progressive, ranked shake pass over `entries`.
+ *
+ * When `config.targetTokens` is set, escalates in ascending relevance order and
+ * stops the instant estimated context `<= config.targetTokens`:
+ * - Stage 1: Dead-weight elision (`useless`, `superseded` file reads).
+ * - Stage 2a → 3a: Low-relevance (`score < 0.55`) tool results, oversized
+ *   tool-call arguments, and blocks compacted then elided.
+ * - Stage 3.5a: Low-relevance paired `(toolCall, toolResult)` exchanges
+ *   collapsed atomically so placeholder framing never starves relevant turns.
+ * - Stage 2b → 3b → 3.5b: Only if still over budget, compact/elide/collapse
+ *   high-relevance regions in ascending score order.
+ * - Stage 4: Older long prose and soft protect-tail trimming (still preserving
+ *   the newest user message and latest assistant reply).
+ *
+ * When `config.targetTokens` is unset:
+ * - If `config.compactStage === false` (e.g. overflow rescue), elides all
+ *   eligible non-protected tool results and blocks.
+ * - Otherwise (default `/shake elide`), elides dead-weight, thinking, and the
+ *   lowest-ranked 70% of the other eligible regions (including oversized
+ *   tool-call arguments) while structurally compacting the top-ranked 30%.
+ */
+export function planProgressiveShake(
+	entries: SessionEntry[],
+	tokenizer: Tokenizer,
+	config: ShakeConfig,
+	options: PlanProgressiveShakeOptions = {},
+): ProgressiveShakePlan {
+	const budgeted = typeof config.targetTokens === "number" && Number.isFinite(config.targetTokens);
+	const targetTokens = budgeted ? Math.max(0, config.targetTokens!) : undefined;
+	const allowCompactStage = config.compactStage !== false;
+
+	const scan = scanBranchRegions(entries, tokenizer, config, {
+		includeProtectedTail: budgeted,
+		includeProse: budgeted && !options.toolResultsOnly,
+		includeToolCallArgs: allowCompactStage && !options.toolResultsOnly,
+		includeToolExchanges: budgeted && !options.toolResultsOnly,
+		includeThinking: !options.toolResultsOnly,
+	});
+	const empty: ProgressiveShakePlan = {
+		items: [],
+		artifactRegions: [],
+		tokensBefore: scan.totalTokens,
+		tokensAfter: scan.totalTokens,
+		tokensFreed: 0,
+		toolResultsCompacted: 0,
+		toolResultsDropped: 0,
+		blocksCompacted: 0,
+		blocksDropped: 0,
+		proseCompacted: 0,
+		proseDropped: 0,
+		thinkingBlocksDropped: 0,
+		stageReached: 0,
+	};
+	if (scan.regions.length === 0) return empty;
+
+	const candidates = options.toolResultsOnly
+		? scan.regions.filter(region => region.kind === "toolResult")
+		: scan.regions;
+	if (candidates.length === 0) return empty;
+
+	const fallbackScores = scoreShakeRegionsAlgorithmically(candidates, entries.length);
+	const scoreOf = (region: ShakeRegion): number => {
+		const key = shakeRegionKey(region);
+		const ext = options.scores?.get(key);
+		if (ext !== undefined && Number.isFinite(ext)) {
+			if ((region.kind === "toolResult" || region.kind === "toolExchange") && region.useless && !region.isError)
+				return 0;
+			if ((region.kind === "toolResult" || region.kind === "toolExchange") && region.superseded)
+				return Math.min(ext * 0.25, 0.15);
+			return Math.min(1, Math.max(0, ext));
+		}
+		return fallbackScores.get(key) ?? 0.5;
+	};
+
+	const byShedOrder = (a: ShakeRegion, b: ShakeRegion): number => {
+		const ds = scoreOf(a) - scoreOf(b);
+		if (Math.abs(ds) > 1e-6) return ds;
+		return b.tokens - a.tokens;
+	};
+	// Among high-relevance regions competing for a tight budget, prefer compacting/shedding
+	// lower value-per-token density (giant dumps) before evicting many smaller relevant items.
+	const byHighRelDensity = (a: ShakeRegion, b: ShakeRegion): number => {
+		const da = scoreOf(a) / Math.max(1, Math.log2(Math.max(256, a.tokens) / 128));
+		const db = scoreOf(b) / Math.max(1, Math.log2(Math.max(256, b.tokens) / 128));
+		if (Math.abs(da - db) > 1e-6) return da - db;
+		return byShedOrder(a, b);
+	};
+
+	interface Decision {
+		level: ShakeActionLevel;
+		replacement: string;
+		replacementTokens: number;
+		saved: number;
+	}
+	const decisions = new Map<ShakeRegion, Decision>();
+	const blockDecisionsBySlot = new Map<string, ShakeRegion[]>();
+	// Track toolResult / toolCallArg decisions by toolCallId so paired toolExchange collapse
+	// supersedes them cleanly without double-counting tokens or mutating collapsed calls.
+	const decisionsByToolCallId = new Map<string, ShakeRegion[]>();
+	const collapsedToolCallIds = new Set<string>();
+	let currentTokens = scan.totalTokens;
+	let stageReached: 0 | 1 | 2 | 3 | 4 = 0;
+
+	const registerToolCallDecision = (toolCallId: string, region: ShakeRegion) => {
+		const list = decisionsByToolCallId.get(toolCallId);
+		if (list) {
+			if (!list.includes(region)) list.push(region);
+		} else {
+			decisionsByToolCallId.set(toolCallId, [region]);
+		}
+	};
+
+	const applyElide = (region: ShakeRegion, stage: 1 | 3 | 4): boolean => {
+		if (region.kind === "toolExchange") return false;
+		if (
+			(region.kind === "toolResult" || region.kind === "toolCallArg") &&
+			collapsedToolCallIds.has(region.toolCallId)
+		) {
+			return false;
+		}
+		const prev = decisions.get(region);
+		if (prev?.level === "elide") return false;
+		const placeholder = elisionText(region, 1, options.artifactId);
+		const replTokens = placeholder.length > 0 ? tokenizer.countTokens(placeholder) : 0;
+		const newSaved = Math.max(0, region.tokens - replTokens);
+		const prevSaved = prev?.saved ?? 0;
+		if ((prev !== undefined || targetTokens !== undefined) && newSaved <= prevSaved) return false;
+		if (region.kind === "prose") {
+			const inner = blockDecisionsBySlot.get(slotKey(region.entryIndex, region.blockIndex));
+			if (inner) {
+				for (const b of inner) {
+					const bd = decisions.get(b);
+					if (bd) {
+						currentTokens += bd.saved;
+						decisions.delete(b);
+					}
+				}
+				blockDecisionsBySlot.delete(slotKey(region.entryIndex, region.blockIndex));
+			}
+		}
+		decisions.set(region, {
+			level: "elide",
+			replacement: placeholder,
+			replacementTokens: replTokens,
+			saved: newSaved,
+		});
+		if (region.kind === "block") {
+			const key = slotKey(region.entryIndex, region.blockIndex);
+			const list = blockDecisionsBySlot.get(key);
+			if (list) {
+				if (!list.includes(region)) list.push(region);
+			} else {
+				blockDecisionsBySlot.set(key, [region]);
+			}
+		} else if (region.kind === "toolResult" || region.kind === "toolCallArg") {
+			registerToolCallDecision(region.toolCallId, region);
+		}
+		currentTokens = Math.max(0, currentTokens - (newSaved - prevSaved));
+		if (stage > stageReached) stageReached = stage;
+		return true;
+	};
+
+	const applyCompact = (region: ShakeRegion, stage: 2 | 4): boolean => {
+		if (!allowCompactStage || decisions.has(region) || region.kind === "toolExchange" || region.kind === "thinking") {
+			return false;
+		}
+		if (
+			(region.kind === "toolResult" || region.kind === "toolCallArg") &&
+			collapsedToolCallIds.has(region.toolCallId)
+		) {
+			return false;
+		}
+		const compacted = compactShakeText(region.originalText, {
+			footer: omitted => shakeCompactFooter(omitted, region.tokens, 1, options.artifactId),
+		});
+		if (!compacted) return false;
+		const replTokens = tokenizer.countTokens(compacted);
+		const saved = region.tokens - replTokens;
+		if (saved < MIN_COMPACT_SAVINGS_TOKENS || saved / Math.max(1, region.tokens) < MIN_COMPACT_SAVINGS_RATIO) {
+			return false;
+		}
+		if (region.kind === "prose") {
+			const inner = blockDecisionsBySlot.get(slotKey(region.entryIndex, region.blockIndex));
+			if (inner) {
+				for (const b of inner) {
+					const bd = decisions.get(b);
+					if (bd) {
+						currentTokens += bd.saved;
+						decisions.delete(b);
+					}
+				}
+				blockDecisionsBySlot.delete(slotKey(region.entryIndex, region.blockIndex));
+			}
+		}
+		decisions.set(region, { level: "compact", replacement: compacted, replacementTokens: replTokens, saved });
+		if (region.kind === "block") {
+			const key = slotKey(region.entryIndex, region.blockIndex);
+			const list = blockDecisionsBySlot.get(key);
+			if (list) list.push(region);
+			else blockDecisionsBySlot.set(key, [region]);
+		} else if (region.kind === "toolResult" || region.kind === "toolCallArg") {
+			registerToolCallDecision(region.toolCallId, region);
+		}
+		currentTokens = Math.max(0, currentTokens - saved);
+		if (stage > stageReached) stageReached = stage;
+		return true;
+	};
+
+	const applyCollapseExchange = (region: ToolExchangeCollapseRegion, stage: 3 | 4): boolean => {
+		if (collapsedToolCallIds.has(region.toolCallId)) return false;
+		// Credit back any earlier partial toolResult/toolCallArg decisions on this exact toolCallId.
+		const priorParts = decisionsByToolCallId.get(region.toolCallId) ?? [];
+		let priorSaved = 0;
+		for (const part of priorParts) {
+			const d = decisions.get(part);
+			if (d) priorSaved += d.saved;
+		}
+		const totalSaved = Math.max(0, region.tokens - COLLAPSED_EXCHANGE_OVERHEAD_TOKENS);
+		if (totalSaved <= priorSaved) return false;
+		for (const part of priorParts) {
+			const d = decisions.get(part);
+			if (d) {
+				currentTokens += d.saved;
+				decisions.delete(part);
+			}
+		}
+		decisionsByToolCallId.delete(region.toolCallId);
+		collapsedToolCallIds.add(region.toolCallId);
+		decisions.set(region, {
+			level: "collapse",
+			replacement: "",
+			replacementTokens: COLLAPSED_EXCHANGE_OVERHEAD_TOKENS,
+			saved: totalSaved,
+		});
+		currentTokens = Math.max(0, currentTokens - totalSaved);
+		if (stage > stageReached) stageReached = stage;
+		return true;
+	};
+
+	const contentRegionsOutsideTail = candidates.filter(
+		region =>
+			region.kind !== "prose" &&
+			region.kind !== "toolExchange" &&
+			(!region.inProtectTail || (region.kind === "toolResult" && region.useless && !region.isError)),
+	);
+	const deadWeight = contentRegionsOutsideTail.filter(isDeadWeight).sort(byShedOrder);
+	const regular = contentRegionsOutsideTail.filter(region => !isDeadWeight(region)).sort(byShedOrder);
+	const exchangesOutsideTail = candidates
+		.filter((region): region is ToolExchangeCollapseRegion => region.kind === "toolExchange" && !region.inProtectTail)
+		.sort(byShedOrder);
+
+	if (targetTokens !== undefined) {
+		// Stage 1: Dead weight (always shed first).
+		for (const region of deadWeight) applyElide(region, 1);
+
+		const lowRel = regular.filter(region => scoreOf(region) < HIGH_RELEVANCE_THRESHOLD);
+		const highRel = regular.filter(region => scoreOf(region) >= HIGH_RELEVANCE_THRESHOLD).sort(byHighRelDensity);
+		const lowExchanges = exchangesOutsideTail.filter(region => scoreOf(region) < HIGH_RELEVANCE_THRESHOLD);
+		const highExchanges = exchangesOutsideTail
+			.filter(region => scoreOf(region) >= HIGH_RELEVANCE_THRESHOLD)
+			.sort(byHighRelDensity);
+
+		// Stage 2a → 3a: Compact then fully elide low-relevance content regions first.
+		if (currentTokens > targetTokens && allowCompactStage) {
+			for (const region of lowRel) {
+				if (currentTokens <= targetTokens) break;
+				applyCompact(region, 2);
+			}
+		}
+		if (currentTokens > targetTokens) {
+			for (const region of lowRel) {
+				if (currentTokens <= targetTokens) break;
+				applyElide(region, 3);
+			}
+		}
+
+		// Stage 3.5a: Collapse low-relevance paired (toolCall, toolResult) exchanges so empty
+		// placeholder skeletons never force degradation of high-relevance turns.
+		if (currentTokens > targetTokens) {
+			for (const ex of lowExchanges) {
+				if (currentTokens <= targetTokens) break;
+				applyCollapseExchange(ex, 3);
+			}
+		}
+
+		// Stage 2b → 3b → 3.5b: Only if STILL over budget, compact/elide/collapse high-relevance
+		// regions in ascending score order.
+		if (currentTokens > targetTokens && allowCompactStage) {
+			for (const region of highRel) {
+				if (currentTokens <= targetTokens) break;
+				applyCompact(region, 2);
+			}
+		}
+		if (currentTokens > targetTokens) {
+			for (const region of highRel) {
+				if (currentTokens <= targetTokens) break;
+				applyElide(region, 3);
+			}
+		}
+		if (currentTokens > targetTokens) {
+			for (const ex of highExchanges) {
+				if (currentTokens <= targetTokens) break;
+				applyCollapseExchange(ex, 3);
+			}
+		}
+
+		// Stage 4a: Deep trim of older long prose (outside protect tail and never the newest user/assistant turn).
+		if (currentTokens > targetTokens) {
+			const proseCandidates = candidates
+				.filter(
+					region =>
+						region.kind === "prose" &&
+						!region.inProtectTail &&
+						region.entryIndex !== scan.lastAssistantEntryIndex &&
+						region.entryIndex !== scan.lastUserEntryIndex,
+				)
+				.sort(byShedOrder);
+			if (allowCompactStage) {
+				for (const region of proseCandidates) {
+					if (currentTokens <= targetTokens) break;
+					applyCompact(region, 4);
+				}
+			}
+			for (const region of proseCandidates) {
+				if (currentTokens <= targetTokens) break;
+				applyElide(region, 4);
+			}
+		}
+
+		// Stage 4b: Relax soft protect tail (still preserving the final assistant reply & newest user prompt).
+		if (currentTokens > targetTokens) {
+			const tailCandidates = candidates
+				.filter(
+					region =>
+						region.inProtectTail &&
+						region.kind !== "prose" &&
+						region.kind !== "toolExchange" &&
+						region.entryIndex !== scan.lastAssistantEntryIndex &&
+						region.entryIndex !== scan.lastUserEntryIndex &&
+						!decisions.has(region),
+				)
+				.sort(byShedOrder);
+			if (allowCompactStage) {
+				for (const region of tailCandidates) {
+					if (currentTokens <= targetTokens) break;
+					applyCompact(region, 4);
+				}
+			}
+			for (const region of tailCandidates) {
+				if (currentTokens <= targetTokens) break;
+				applyElide(region, 4);
+			}
+			const tailExchanges = candidates
+				.filter(
+					(region): region is ToolExchangeCollapseRegion =>
+						region.kind === "toolExchange" &&
+						region.inProtectTail &&
+						region.assistantEntryIndex !== scan.lastAssistantEntryIndex &&
+						region.entryIndex !== scan.lastUserEntryIndex,
+				)
+				.sort(byShedOrder);
+			for (const ex of tailExchanges) {
+				if (currentTokens <= targetTokens) break;
+				applyCollapseExchange(ex, 4);
+			}
+		}
+	} else {
+		// Unbudgeted `/shake elide` or rescue pass.
+		for (const region of deadWeight) applyElide(region, 1);
+		if (!allowCompactStage) {
+			for (const region of regular) applyElide(region, 3);
+		} else {
+			// Thinking cannot be compacted, so it is always elided and the kept share ranks only the rest.
+			const compactable: ShakeRegion[] = [];
+			for (const region of regular) {
+				if (region.kind === "thinking") applyElide(region, 3);
+				else compactable.push(region);
+			}
+			const keepCompactCount =
+				compactable.length >= 3 ? Math.max(1, Math.round(compactable.length * UNBUDGETED_COMPACT_TOP_FRACTION)) : 0;
+			const elideCount = Math.max(0, compactable.length - keepCompactCount);
+			for (let i = 0; i < elideCount; i++) applyElide(compactable[i], 3);
+			for (let i = elideCount; i < compactable.length; i++) {
+				if (!applyCompact(compactable[i], 2)) applyElide(compactable[i], 3);
+			}
+		}
+	}
+
+	if (decisions.size === 0) return empty;
+
+	// Emit artifact regions & planned items in document order with accurate 1-based region numbers.
+	const selectedRegions = candidates.filter(region => decisions.has(region));
+	let toolResultsCompacted = 0;
+	let toolResultsDropped = 0;
+	let blocksCompacted = 0;
+	let blocksDropped = 0;
+	let proseCompacted = 0;
+	let proseDropped = 0;
+	let thinkingBlocksDropped = 0;
+	let totalFreed = 0;
+
+	const items: ProgressiveShakeItem[] = selectedRegions.map((region, index) => {
+		const regionNumber = index + 1;
+		const decision = decisions.get(region)!;
+		let effectiveLevel: ShakeActionLevel = decision.level;
+		let replacement: string;
+		let replacementTokens: number;
+
+		if (decision.level === "collapse") {
+			replacement = shakePlaceholder(region.tokens, regionNumber, options.artifactId);
+			replacementTokens = COLLAPSED_EXCHANGE_OVERHEAD_TOKENS;
+		} else if (decision.level === "compact") {
+			const compacted = compactShakeText(region.originalText, {
+				footer: omitted => shakeCompactFooter(omitted, region.tokens, regionNumber, options.artifactId),
+			});
+			if (compacted) {
+				replacement = compacted;
+			} else {
+				effectiveLevel = "elide";
+				replacement = shakePlaceholder(region.tokens, regionNumber, options.artifactId);
+			}
+			replacementTokens = replacement.length > 0 ? tokenizer.countTokens(replacement) : 0;
+		} else {
+			replacement = elisionText(region, regionNumber, options.artifactId);
+			replacementTokens = replacement.length > 0 ? tokenizer.countTokens(replacement) : 0;
+		}
+		const freed = Math.max(0, region.tokens - replacementTokens);
+		totalFreed += freed;
+
+		if (region.kind === "toolResult" || region.kind === "toolExchange") {
+			if (effectiveLevel === "compact") toolResultsCompacted++;
+			else toolResultsDropped++;
+		} else if (region.kind === "block" || region.kind === "toolCallArg") {
+			if (effectiveLevel === "compact") blocksCompacted++;
+			else blocksDropped++;
+		} else if (region.kind === "thinking") {
+			thinkingBlocksDropped += region.blocks;
+		} else {
+			if (effectiveLevel === "compact") proseCompacted++;
+			else proseDropped++;
+		}
+
+		return {
+			region,
+			level: effectiveLevel,
+			regionNumber,
+			score: scoreOf(region),
+			replacement,
+			replacementTokens,
+		};
+	});
+
+	if (totalFreed < config.minSavings) return empty;
+
+	return {
+		items,
+		artifactRegions: selectedRegions,
+		tokensBefore: scan.totalTokens,
+		tokensAfter: Math.max(0, scan.totalTokens - totalFreed),
+		tokensFreed: totalFreed,
+		toolResultsCompacted,
+		toolResultsDropped,
+		blocksCompacted,
+		blocksDropped,
+		proseCompacted,
+		proseDropped,
+		thinkingBlocksDropped,
+		stageReached,
+	};
+}
+
+interface TextSlot {
+	read(): string;
+	write(value: string): void;
+}
+
+function getBlockTextSlot(entry: SessionMessageEntry | CustomMessageEntry, blockIndex: number): TextSlot | undefined {
+	if (entry.type === "message") {
+		const message = entry.message as { content: unknown };
+		if (blockIndex === -1) {
+			if (typeof message.content !== "string") return undefined;
+			return {
+				read: () => message.content as string,
+				write: value => {
+					message.content = value;
+				},
+			};
+		}
+		if (!Array.isArray(message.content)) return undefined;
+		const block = message.content[blockIndex] as TextContent | undefined;
+		if (block?.type !== "text") return undefined;
+		return {
+			read: () => block.text,
+			write: value => {
+				block.text = value;
+			},
+		};
+	}
+	// custom_message
+	if (blockIndex === -1) {
+		if (typeof entry.content !== "string") return undefined;
+		return {
+			read: () => entry.content as string,
+			write: value => {
+				entry.content = value;
+			},
+		};
+	}
+	if (!Array.isArray(entry.content)) return undefined;
+	const block = entry.content[blockIndex] as TextContent | undefined;
+	if (block?.type !== "text") return undefined;
+	return {
+		read: () => block.text,
+		write: value => {
+			block.text = value;
+		},
+	};
+}
+
+/**
+ * Pure mutation: replace a single region's content in place.
+ *
+ * - `toolResult`: replaces its first non-empty text block with `replacement`,
+ *   removes other text blocks, preserves non-text blocks, and stamps `prunedAt`
+ *   on full elision (`level === "elide"`).
+ * - `toolCallArg`: replaces the oversized string argument in `toolCall.arguments`
+ *   while keeping `id`, `name`, and short metadata keys (e.g. `path`) intact.
+ * - `toolExchange`: removes the paired `toolCall` from `assistantEntry` and
+ *   stamps `collapsedAt` on `toolResult` (prefer {@link applyShakeRegions} to
+ *   aggregate multiple collapsed calls on one assistant turn into a single note).
+ * - `block` / `prose`: splices `replacement` over `[start, end)` of the target
+ *   text block and updates `elidedOutputTokens` on assistant messages.
+ * - `thinking`: removes the turn's thinking blocks, ignoring `replacement`. It
+ *   shifts content indexes, so {@link applyShakeRegions} applies it last.
+ */
+export function applyShakeRegion(
+	region: ShakeRegion,
+	replacement: string,
+	replacementTokens: number,
+	level: ShakeActionLevel = "elide",
+): void {
+	if (region.kind === "toolResult") {
+		const message = region.entry.message as ToolResultMessage;
+		const replacementIndex = message.content.findIndex(block => block.type === "text" && block.text.length > 0);
+		if (replacementIndex < 0) return;
+		const kept: typeof message.content = [];
+		for (let index = 0; index < message.content.length; index++) {
+			const block = message.content[index];
+			if (block.type !== "text") kept.push(block);
+			else if (index === replacementIndex) kept.push({ type: "text", text: replacement });
+		}
+		message.content = kept;
+		if (level === "elide") message.prunedAt = Date.now();
+		invalidateMessageCache(message as AgentMessage);
+		return;
+	}
+	if (region.kind === "toolCallArg") {
+		const message = region.entry.message as AssistantMessage;
+		const block = message.content[region.blockIndex];
+		if (block?.type !== "toolCall" || !block.arguments || typeof block.arguments !== "object") return;
+		(block.arguments as Record<string, unknown>)[region.argKey] = replacement;
+		message.elidedOutputTokens = (message.elidedOutputTokens ?? 0) + Math.max(0, region.tokens - replacementTokens);
+		invalidateMessageCache(message);
+		return;
+	}
+	if (region.kind === "toolExchange") {
+		applyCollapsedExchanges([{ region, replacement, replacementTokens, regionNumber: 1 }]);
+		return;
+	}
+	if (region.kind === "thinking") {
+		const message = region.entry.message as AssistantMessage;
+		message.content = stripThinking(message.content);
+		invalidateMessageCache(message);
+		return;
+	}
+	const slot = getBlockTextSlot(region.entry, region.blockIndex);
+	if (!slot) return;
+	const text = slot.read();
+	slot.write(text.slice(0, region.start) + replacement + text.slice(region.end));
+	if (region.entry.type !== "message") return;
+	const message = region.entry.message;
+	if (message.role === "assistant") {
+		message.elidedOutputTokens = (message.elidedOutputTokens ?? 0) + Math.max(0, region.tokens - replacementTokens);
+	}
+	invalidateMessageCache(message);
+}
+
+function applyCollapsedExchanges(
+	exchanges: Array<{
+		region: ToolExchangeCollapseRegion;
+		replacement: string;
+		replacementTokens: number;
+		regionNumber?: number;
+	}>,
+): void {
+	const byAssistant = new Map<
+		SessionMessageEntry,
+		Array<{ region: ToolExchangeCollapseRegion; replacement: string; regionNumber?: number }>
+	>();
+	for (const item of exchanges) {
+		const list = byAssistant.get(item.region.assistantEntry);
+		if (list) list.push(item);
+		else byAssistant.set(item.region.assistantEntry, [item]);
+	}
+
+	const now = Date.now();
+	for (const [assistantEntry, group] of byAssistant) {
+		const assistant = assistantEntry.message as AssistantMessage;
+		const dropIds = new Set(group.map(item => item.region.toolCallId));
+		const keptContent = assistant.content.filter(block => !(block.type === "toolCall" && dropIds.has(block.id)));
+
+		// Summarize collapsed calls in one compact line, preserving tool counts and artifact recovery pointer.
+		const counts = new Map<string, number>();
+		let callTokensRemoved = 0;
+		for (const item of group) {
+			counts.set(item.region.toolName, (counts.get(item.region.toolName) ?? 0) + 1);
+			callTokensRemoved += item.region.callTokens;
+			const tr = item.region.entry.message as ToolResultMessage;
+			tr.collapsedAt = now;
+			invalidateMessageCache(tr as AgentMessage);
+		}
+		const toolSummary = [...counts.entries()].map(([name, n]) => (n > 1 ? `${name}×${n}` : name)).join(", ");
+		// Extract artifact URL from first placeholder if present (`— recover: local://N.log`).
+		const recoverMatch = /— recover: ([^\s]+)/.exec(group[0].replacement);
+		const recoverNote = recoverMatch ? ` — recover: ${recoverMatch[1]}` : "";
+		const note = `[collapsed ${group.length} tool ${group.length === 1 ? "call" : "calls"} (${toolSummary})${recoverNote}]`;
+
+		const lastBlock = keptContent.at(-1);
+		if (lastBlock?.type === "text") {
+			lastBlock.text = lastBlock.text.length > 0 ? `${lastBlock.text}\n${note}` : note;
+		} else {
+			keptContent.push({ type: "text", text: note });
+		}
+		assistant.content = keptContent;
+		assistant.elidedOutputTokens = (assistant.elidedOutputTokens ?? 0) + Math.max(0, callTokensRemoved - 10);
+		invalidateMessageCache(assistant);
+	}
+}
+
+/**
+ * Apply many regions at once. Block and prose regions are applied
+ * highest-start-first so that splicing one region never shifts the offsets of
+ * another in the same text block; paired tool exchanges on one assistant turn
+ * collapse into a single summary line. Thinking goes last: removing it shifts
+ * the content indexes other regions address.
+ */
+export function applyShakeRegions(
+	items: Array<{
+		region: ShakeRegion;
+		replacement: string;
+		replacementTokens: number;
+		level?: ShakeActionLevel;
+		regionNumber?: number;
+	}>,
+): void {
+	const exchanges: Array<{
+		region: ToolExchangeCollapseRegion;
+		replacement: string;
+		replacementTokens: number;
+		regionNumber?: number;
+	}> = [];
+	const others: typeof items = [];
+	const thinking: ThinkingShakeRegion[] = [];
+	for (const item of items) {
+		if (item.region.kind === "thinking") {
+			thinking.push(item.region);
+		} else if (item.region.kind === "toolExchange") {
+			exchanges.push({
+				region: item.region,
+				replacement: item.replacement,
+				replacementTokens: item.replacementTokens,
+				regionNumber: item.regionNumber,
+			});
+		} else {
+			others.push(item);
+		}
+	}
+	const ordered = [...others].sort((a, b) => {
+		const aStart = a.region.kind === "block" || a.region.kind === "prose" ? a.region.start : -1;
+		const bStart = b.region.kind === "block" || b.region.kind === "prose" ? b.region.start : -1;
+		return bStart - aStart;
+	});
+	for (const { region, replacement, replacementTokens, level } of ordered) {
+		applyShakeRegion(region, replacement, replacementTokens, level);
+	}
+	if (exchanges.length > 0) applyCollapsedExchanges(exchanges);
+	for (const region of thinking) applyShakeRegion(region, "", 0);
+}

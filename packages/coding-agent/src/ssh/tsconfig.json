@@ -1,0 +1,22 @@
+{
+	"compilerOptions": {
+		"target": "ES2024",
+		"module": "ESNext",
+		"moduleResolution": "Bundler",
+		"jsx": "react-jsx",
+		"strict": true,
+		"noEmit": true,
+		"skipLibCheck": true,
+		"esModuleInterop": true,
+		"paths": {
+			"@ssh/features": ["./features/index.ts"],
+			"@ssh/features/*": ["./features/*"],
+			"@ssh/contracts": ["./contracts/index.ts"],
+			"@ssh/contracts/*": ["./contracts/*"],
+			"@ssh/utils": ["./utils/index.ts"],
+			"@ssh/utils/*": ["./utils/*"],
+			"@ssh/tests/*": ["./tests/*"]
+		}
+	},
+	"include": ["**/*.ts"]
+}

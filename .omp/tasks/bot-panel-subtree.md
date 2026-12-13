@@ -1,0 +1,23 @@
+# Tasks: bot panel sub-lines (D21)
+
+- [x] **bot-subtree-01 Pure sub-line model and diagnostics**
+  - Depends on: none
+  - Done when: `buildSubLines`, `foldSubLines`, `diagnose`, cache and source readers exist with tests for every sub-line kind, empty-section skipping, folding, warnings on one line (D21).
+  - Verify: `bun test test/durable/subtree.test.ts test/durable/diagnostics.test.ts test/durable/panel-sources.test.ts`
+  - Evidence: commit 1af371c4b6; check:types, oxlint, bun test test/durable test/ui/dock test/automation (307 pass)
+  - Handoff: complete
+  - Todo: #75
+- [x] **bot-subtree-02 Endpoint clients op, build stamp, skills and specs fields**
+  - Depends on: bot-subtree-01
+  - Done when: `clients` op lists follow clients; status carries model/build; `bot-create/bot-set --skills --spec`; directive names required skills (D21).
+  - Verify: `bun test test/automation-clients.test.ts test/durable`
+  - Evidence: commit 1af371c4b6; check:types, oxlint, bun test test/durable test/ui/dock test/automation (307 pass)
+  - Handoff: complete
+  - Todo: #76
+- [x] **bot-subtree-03 Panel wiring, render, docs**
+  - Depends on: bot-subtree-02
+  - Done when: rows render the target tree with connectors; drill-down shows all sections; docs and CHANGELOG updated (D21).
+  - Verify: `bun test test/ui/dock test/durable test/automation`; `bun run check:types`; oxlint
+  - Evidence: commit 1af371c4b6; check:types, oxlint, bun test test/durable test/ui/dock test/automation (307 pass)
+  - Handoff: complete
+  - Todo: #77

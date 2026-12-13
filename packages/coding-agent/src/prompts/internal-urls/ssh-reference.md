@@ -1,0 +1,1 @@
+ssh://host/<path>: max 1 MiB. /~/path and /~ use the connected remote account's HOME, not local HOME; /~user is unsupported, /%7E/ is literal. Encode : ? # as %3A %3F %23. Windows hosts use /C:/path (root / lists drives) and PowerShell; other hosts need a verified POSIX shell. `edit` only updates existing regular files in place: no create/delete/move, and symlinks are refused.

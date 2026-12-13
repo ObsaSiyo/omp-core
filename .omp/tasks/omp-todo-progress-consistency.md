@@ -1,0 +1,30 @@
+# Tasks: omp-todo-progress-consistency
+
+- [x] **todo-progress-01 Reveal hint after auto-hide (UI3)**
+  - Depends on: none
+  - Done when: an auto-hidden finished plan leaves `TODO n/n done · /todo expand` in the status row; empty or open plans show nothing; canonical tasks untouched.
+  - Verify: `bun test test/ui/dock/looks.test.tsx`
+  - Evidence: commit 7c495c0dd8 (omp-todo-progress); check:types, oxlint, bun test test/ui/dock (157 pass)
+  - Handoff: complete
+  - Todo: #111
+- [x] **todo-progress-02 Activity lifecycle coverage (UI4, UI5, UI6)**
+  - Depends on: todo-progress-01
+  - Done when: existing run-status, loader-recovery and focused-worker tests pass for main/compaction/focused-child progress sync.
+  - Verify: `bun test test/modes/controllers/event-controller-run-status.test.ts`
+  - Evidence: 39 pass, 0 fail across 3 files
+  - Handoff: complete
+  - Todo: #112
+- [x] **todo-progress-03 Failed todo write keeps prior list, not shown as accepted (UI2)**
+  - Depends on: todo-progress-01
+  - Done when: a failed todo batch returns isError with the prior phases, the tool card renders the error tone, and the HUD (`setTodos`) and branch snapshot ignore error results.
+  - Verify: `bun test test/tools/todo.test.ts`
+  - Evidence: existing guards (event-controller isError checks, canonicalTodoPhases, ui/tools/todo.tsx error tone); test/tools/todo.test.ts 82 pass
+  - Handoff: complete
+  - Todo: #113
+- [x] **todo-progress-04 Scope labels, failed-write notice, PTY proof (UI1, UI2, UI7, UI8, UI9)**
+  - Depends on: todo-progress-03
+  - Done when: `/todo` and the hidden-plan hint name the session-branch scope (and any mirror backend); a refused todo write shows "last write failed · showing last accepted update"; progress on/off/Tern covered by tests, a tmux pane shows the scope line, non-TTY output has no escapes.
+  - Verify: `bun test test/ui/dock test/acp-builtins.test.ts`; tmux pane
+  - Evidence: commit 3a578fc787; check:types, oxlint, 195 pass. tmux pane (TERM_PROGRAM=other, `/todo`): "Scope: session branch (native backend)". Progress on/off/Tern: event-controller-loader-recovery tests. `omp --version | cat -v` clean. Limit: busy-state OSC in a live PTY needs a paid model run; not done. project/planner scopes are not shown (never bound in a session; no cross-project exposure).
+  - Handoff: complete
+  - Todo: #114

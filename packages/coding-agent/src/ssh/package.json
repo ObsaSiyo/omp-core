@@ -1,0 +1,79 @@
+{
+	"name": "@obsasiyo/agent-ssh",
+	"version": "0.1.0",
+	"description": "OpenSSH and SFTP tools for omp and pi, with a managed Bun worker",
+	"keywords": [
+		"omp-plugin",
+		"pi-package",
+		"sftp",
+		"ssh"
+	],
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "https://github.com/ObsaSiyo/agent-ssh.git"
+	},
+	"files": [
+		"index.ts",
+		"worker.ts",
+		"extensions.ts",
+		"features",
+		"contracts",
+		"utils",
+		"scripts",
+		"dist",
+		"tsconfig.json",
+		"docs",
+		"README.md",
+		"LICENSE"
+	],
+	"type": "module",
+	"main": "./index.ts",
+	"exports": {
+		".": "./index.ts",
+		"./client": {
+			"types": "./features/worker/client.ts",
+			"import": "./dist/client.js"
+		},
+		"./extension": "./dist/extensions.js"
+	},
+	"scripts": {
+		"build": "node scripts/build.mjs",
+		"check": "tsc --noEmit && node scripts/check-boundaries.mjs",
+		"test": "bun test tests",
+		"test:client": "node --test tests/worker/client.node.mjs",
+		"test:live": "node --test tests/worker/live.node.mjs"
+	},
+	"dependencies": {
+		"@oh-my-pi/pi-natives": "19.4.11",
+		"@oh-my-pi/pi-utils": "19.4.11",
+		"@sinclair/typebox": "0.34.52",
+		"p-queue": "10.0.0",
+		"p-retry": "9.0.0",
+		"ssh2-streams": "0.4.10",
+		"write-file-atomic": "8.0.0",
+		"zod": "4.6.7"
+	},
+	"devDependencies": {
+		"@types/bun": "1.4.5",
+		"@types/ssh2-streams": "0.1.13",
+		"@types/write-file-atomic": "4.0.3",
+		"esbuild": "0.28.2",
+		"fast-check": "4.11.0",
+		"typescript": "5.9.3"
+	},
+	"engines": {
+		"bun": ">=1.4.4",
+		"node": ">=22.19.0"
+	},
+	"omp": {
+		"extensions": [
+			"./dist/extensions.js"
+		]
+	},
+	"pi": {
+		"extensions": [
+			"./dist/extensions.js"
+		]
+	}
+}

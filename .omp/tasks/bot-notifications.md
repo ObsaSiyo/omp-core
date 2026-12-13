@@ -1,0 +1,23 @@
+# Tasks: bot notifications (D22)
+
+- [x] **bot-notify-01 Notification model and persisted cursor**
+  - Depends on: none
+  - Done when: events map to notifications once, no replay for a new session, cursor survives reopen, restart-twice delivers nothing, crash redelivery dedupes by sequence, collapsed per bot (D22).
+  - Verify: `bun test test/durable/notifications.test.ts`
+  - Evidence: commit 3608e306b5; check:types, oxlint, bun test test/durable test/ui/dock test/automation (314 pass)
+  - Handoff: complete
+  - Todo: #72
+- [x] **bot-notify-02 Session wiring, setting and delivery**
+  - Depends on: bot-notify-01
+  - Done when: interactive mode polls with the panel feed, shows notices and row badge, sends the agent message unless `bots.notifyAgent` is false (D22).
+  - Verify: `bun test test/ui/dock test/durable`; `bun run check:types`
+  - Evidence: commit 3608e306b5; check:types, oxlint, bun test test/durable test/ui/dock test/automation (314 pass)
+  - Handoff: complete
+  - Todo: #73
+- [x] **bot-notify-03 Docs**
+  - Depends on: bot-notify-02
+  - Done when: Bots docs and CHANGELOG describe notifications and tell agents not to loop on `events --follow` (D22).
+  - Verify: read `docs/automation.md`
+  - Evidence: commit 3608e306b5; check:types, oxlint, bun test test/durable test/ui/dock test/automation (314 pass)
+  - Handoff: complete
+  - Todo: #74

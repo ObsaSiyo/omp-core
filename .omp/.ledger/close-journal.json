@@ -1,0 +1,10 @@
+{
+ "close-omp-2": {
+  "revision": "1fd0d9e9b0776a10",
+  "intent": true,
+  "receipt": {
+   "ok": true,
+   "text": "RAN pass omp-types\nCLOSE PASS revision=1fd0d9e9b0776a10 operation=close-omp-2"
+  }
+ }
+}
