@@ -20,7 +20,7 @@ interface Step {
 }
 
 /**
- * Native equivalent of `scripts/link-omp.sh` for Windows, where `sh` is
+ * Native equivalent of this feature's `link-omp.sh` for Windows, where `sh` is
  * unavailable (issue #12483). Same semantics: verify the wrapper target,
  * resolve Bun's global bin dir (`bun pm -g bin`, then
  * `${BUN_INSTALL:-$HOME/.bun}/bin`), and link `omp` to it — symlink first,
@@ -70,7 +70,7 @@ function linkOmpWindows(repoRoot: string): number {
 const steps: Step[] = [
 	{ label: "bun install", cmd: ["bun", "install"] },
 	{ label: "coding-agent link", cmd: ["bun", "--cwd=packages/coding-agent", "link"] },
-	{ label: "link omp", cmd: ["sh", "scripts/link-omp.sh"] },
+	{ label: "link omp", cmd: ["sh", "src/features/setup/link-omp.sh"] },
 ];
 
 for (const step of steps) {
